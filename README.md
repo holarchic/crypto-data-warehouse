@@ -89,7 +89,7 @@ flowchart LR
 ```
 
 - **Collectors:** one container per exchange. Each polls on candle boundaries, stays inside the exchange's rate limit, and resumes from its last stored bar after a restart. Writes are idempotent.
-- **Storage:** TimescaleDB, compressed after 7 days. Nothing is deleted, so plan disk for growth (Requirements below). 1m candles have their own table, so they can sit on a separate volume.
+- **Storage:** TimescaleDB, compressed after 7 days. Nothing is deleted, so plan disk for growth (Requirements below). Every hypertable can sit on a separate volume, through one tablespace (`scripts/move-to-volume.sh`).
 - **API:** read-only FastAPI, plus a parquet export for bulk pulls.
 
 Module and table detail: [`ARCHITECTURE.md`](ARCHITECTURE.md).

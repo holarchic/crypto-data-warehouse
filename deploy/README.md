@@ -35,7 +35,7 @@
 | DB shell | `docker compose exec db psql -U candles candle_collector` |
 | Migrations | `./scripts/migrate.sh --status` shows what is applied and pending; `./scripts/migrate.sh` applies the pending ones in order, each in one transaction with its `schema_migrations` row. A new schema change is a new `db/migrations/NNN-<name>.sql`; `db/init.sql` is frozen at the 001–013 baseline |
 | Backup DB (local dump) | `./scripts/backup.sh` |
-| Restore DB (local dump) | Stop the collectors, api and monitor, then `./scripts/restore.sh backups/<file>.dump`. It recreates `candle_collector` from the dump with the Disaster recovery steps: a fresh database, a strict restore, and migration 013 before the scheduler restarts. Then `./scripts/migrate.sh --status` (`--adopt` first for a dump taken before the ledger) and `./scripts/migrate.sh`, before starting the services again |
+| Restore DB (local dump) | Stop the collectors, api and monitor, then `./scripts/restore.sh backups/<file>.dump`. It recreates `candle_collector` from the dump with the Disaster recovery steps: a fresh database, a strict restore, and migration 013 before the scheduler restarts. Then `./scripts/migrate.sh --status` (`--adopt` first for a dump taken before the ledger) and `./scripts/migrate.sh`, then `./scripts/move-to-volume.sh` (Volume placement), before starting the services again |
 | Verify compression | `./scripts/verify-compression.sh` |
 
 ## API Queries
@@ -77,7 +77,7 @@ Pass: returns ≥1 candle with all OHLCV fields populated, correct exchange/symb
 
 ## Production
 
-- **Server:** one VPS. The reference install is a Hetzner CX33 (x86, 4 vCPU, 8 GB RAM, 80 GB disk) plus a Hetzner Cloud Volume mounted at `/mnt/pgvol` for the 1m candles tablespace
+- **Server:** one VPS. The reference install is a Hetzner CX33 (x86, 4 vCPU, 8 GB RAM, 80 GB disk) plus a Hetzner Cloud Volume mounted at `/mnt/pgvol` for the `ts_1m` tablespace, which holds every hypertable (Volume placement below)
 - **API access:** SSH tunnel, `ssh -L 8000:localhost:8000 <server>`, then query `localhost:8000`
 - **Project dir:** `/opt/crypto-data-warehouse`
 
@@ -196,6 +196,19 @@ The checksum check runs first, so a missing or changed file stops before anythin
   - HL 1m;
   - the Bybit/OKX 30 s and Binance settlement-window OI density.
 
+## Volume placement
+
+`./scripts/move-to-volume.sh [--dry-run | --stop | --only <hypertable>]` puts every hypertable's storage on the `ts_1m` tablespace, so the database grows on the volume and not on the root disk. `ts_1m` keeps the name it got when it held only 1m candles. The script is idempotent: each run moves what is left and reports placement from the catalog.
+
+- **What it moves, in order.** It attaches `ts_1m` to each hypertable, so new chunks land there. Then it moves each compressed chunk whole (`move_chunk`), then each chunk primary key whose chunk is already on the volume, then each hypertable's primary key, which decides where new chunks' primary keys go. The hypertable step waits until no chunk primary key of that table is left on the root disk, because it rewrites them all in one transaction.
+- **Pending chunks.** An uncompressed chunk created before the attachment compresses where it is, so nothing of it moves until it is compressed. The script names each pending chunk with the date its compression is due and prints `MOVE: PENDING <date>`; rerun it on that date. `MOVE: DONE` means every chunk relation and hypertable primary key is on `ts_1m` and every hypertable is attached. Anything else is `MOVE: INCOMPLETE` (exit 1): rerun it.
+- **Locks and budgets.** Each item is one statement in its own transaction. It waits at most 5 s for its locks, then has a budget: 120 s for a chunk move, 30 s for a chunk primary key, 10 s for a hypertable primary key. A reader or writer of that chunk waits while it runs. An item that can't get its locks or runs over is rolled back and left for the next run.
+- **When.** Mid-interval, away from the 00/08/16 settlements, a running compression job (`timescaledb_information.job_stats`), the 05:30 backup and the 06:30 repair. Check free space on both mounts first: the volume must hold what moves, and the copies write WAL on the root disk. Watch the newest Binance 1m bar's lag and the HL OI rows' age, as for the scorecard.
+- **Stopping.** `./scripts/move-to-volume.sh --stop` ends a running move from another shell: its current item rolls back, no later item starts, and the stopped run exits 1. Rerun to resume.
+- **`--only <hypertable>`** moves one table. The report still covers all of them, so it usually ends INCOMPLETE.
+- **After a restore.** A snapshot taken after the move restores its placement. An older one restores the old placement, and the script moves it (Disaster recovery, step 6).
+- **A new hypertable** lands on the default tablespace. Run the script after the migration that creates it.
+
 ## Offsite backups
 
 `scripts/backup-offsite.sh` streams `pg_dump` from the db container into a [restic](https://restic.net) repository in a bucket every night at 05:30 UTC. That slot is clear of discovery, the HL pull and the compression jobs. On Backblaze B2, restic reaches the bucket through [rclone](https://rclone.org)'s native B2 backend; B2's S3 endpoint can cut off reads of intact files.
@@ -294,6 +307,7 @@ db_sql() { "${DC[@]}" exec -T db psql -X -v ON_ERROR_STOP=1 -U candles "$@"; }
    - `db_sql -d candle_collector < db/migrations/013-keep-all-history.sql`, then check that `SELECT count(*) FROM timescaledb_information.jobs WHERE proc_name = 'policy_retention'` returns 0. A snapshot taken before 013 brings its retention jobs back, and `post_restore` restarts the scheduler that runs them.
    - `db_sql -d candle_collector -c 'SELECT timescaledb_post_restore()'`
    - `./scripts/migrate.sh --status`. A snapshot taken before the ledger reports `pre-ledger`: run `./scripts/migrate.sh --adopt`, which records 001–013 only if `db/baseline-check.sql` passes, and stop to reconcile any check it names. Then `./scripts/migrate.sh` applies anything newer, before any consumer starts.
+   - `./scripts/move-to-volume.sh`, still before any consumer starts. It reports DONE for a snapshot taken after the move; an older snapshot's chunks move now (Volume placement).
 7. **Bring it back.**
    - Build and start the rest with `"${DC[@]}" build` and `up -d --no-deps <services>`.
    - Run `deploy/install-cron.sh`.
