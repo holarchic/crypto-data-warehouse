@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # scripts/move-to-volume.sql against a real TimescaleDB built from init.sql + ledger.sql, shaped like
 # prod (ts_1m exists, candles_1m attached, every hypertable seeded with compressed and uncompressed
-# chunks): placement after each pass, the PENDING date, integrity, a held lock, --stop mid-move, an
-# over-budget move, measured reader and writer waits, a compression race, a lost attachment, and
+# chunks): placement after each pass, the PENDING date, integrity, a held lock, --stop during an item, an
+# over-budget move cancelled mid-copy, measured reader and writer waits, a compression race, a lost attachment, and
 # placement through pg_dump/pg_restore. Runs outside pytest, from the project root, with Docker:
 #
 #     ./tests/integration/check_move_to_volume.sh
@@ -114,21 +114,71 @@ integrity() {
         printf '%s ' "$t"; q -c "SELECT count(*) || ' ' || coalesce(sum(hashtext(x::text)::bigint), 0) FROM $t x"
     done
 }
-# Timed statements in their own session (autocommit, one transaction each): the longest one's ms.
-# Usage: timed_loop <name> <statement> <count>; runs in the background, writes $WORK/<name>.max.
-timed_loop() {
+# Assertions over the oracle queries above. Each captures its value first and fails on a failed query,
+# so an error can't pass for an empty or matching result in any calling context.
+expect_off() {  # expect_off <none|some> <hypertable> <where> <message>
+    local out
+    out=$(off_ts "$2" "$3") || die "$4: the placement query failed"
+    case "$1" in
+        none) [ -z "$out" ] || die "$4: $(head -3 <<< "$out")" ;;
+        some) [ -n "$out" ] || die "$4" ;;
+    esac
+}
+expect_eq() {  # expect_eq <expected> <message> <command...>
+    local out
+    out=$("${@:3}") || die "$2: the query failed"
+    [ "$out" = "$1" ] || die "$2 (got '${out}')"
+}
+# Every hypertable's off-ts_1m relations, hashed: a placement snapshot.
+placement() {
+    local t out all=""
+    for t in $TABLES; do
+        out=$(off_ts "$t") || die "placement query failed for $t"
+        all+="$out"$'\n'
+    done
+    md5sum <<< "$all"
+}
+# Timed statements in their own session (autocommit, one transaction each), in the background; any SQL
+# error stops the loop. loop_max checks every statement ran and prints the longest (ms).
+LOOP_PIDS=()
+timed_loop() {  # timed_loop <name> <statement> <count>
     local name=$1 stmt=$2 n=$3
     {
+        echo '\set ON_ERROR_STOP on'
         echo '\timing on'
         for _ in $(seq "$n"); do echo "$stmt"; echo '\! sleep 0.05'; done
     } > "$WORK/$name.sql"
-    ( psql_in -q -At < "$WORK/$name.sql" 2>&1 | awk '/^Time:/ { t = $2 + 0; if (t > max) max = t } END { print max + 0 }' \
-        > "$WORK/$name.max" ) &
+    psql_in -q -At < "$WORK/$name.sql" > "$WORK/$name.out" 2>&1 &
+    LOOP_PIDS+=($!)
+}
+# Wait until every named loop has timed a statement, so they overlap what runs next from its start.
+loops_started() {
+    local name
+    for name in "$@"; do
+        for _ in $(seq 100); do grep -q '^Time:' "$WORK/$name.out" 2> /dev/null && break; sleep 0.1; done
+        grep -q '^Time:' "$WORK/$name.out" || die "$name: no statement ran: $(head -3 "$WORK/$name.out")"
+    done
+}
+# Every loop still running, so it overlapped what just finished to its end; then reap them.
+loops_outlasted() {
+    local p
+    for p in "${LOOP_PIDS[@]}"; do kill -0 "$p" 2> /dev/null || die "$1: a timed loop ended before it did; no overlap"; done
+    for p in "${LOOP_PIDS[@]}"; do wait "$p" || die "$1: a timed loop failed"; done
+    LOOP_PIDS=()
+}
+loop_max() {  # loop_max <name> <count>
+    local samples
+    samples=$(grep -c '^Time:' "$WORK/$1.out" || true)
+    [ "$samples" = "$2" ] || die "$1: ${samples} of $2 statements succeeded: $(grep -m3 ERROR "$WORK/$1.out")"
+    awk '/^Time:/ { t = $2 + 0; if (t > max) max = t } END { print max }' "$WORK/$1.out"
 }
 # The longest item of a kind in a script log (ms): the echoed statement, then its Time line.
 item_ms() {
-    awk -v pat="$2" '$0 ~ pat { s = 1; next } s && /^Time:/ { t = $2 + 0; if (t > max) max = t; s = 0 } END { print max + 0 }' \
-        "$WORK/$1.log"
+    local v
+    v=$(awk -v pat="$2" '$0 ~ pat { s = 1; next } s && /^Time:/ { t = $2 + 0; if (t > max) max = t; s = 0; n++ } END { if (n) print max }' \
+        "$WORK/$1.log")
+    [ -n "$v" ] || die "$1: no timed item matching '$2'"
+    echo "$v"
 }
 under() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a < b) }'; }
 
@@ -199,67 +249,89 @@ active_pk_mb=$(q -c "SELECT (pg_relation_size(i.indexrelid) / 1e6)::int FROM pg_
 [ "$active_pk_mb" -ge 50 ] || die "the active candles_1m chunk PK is ${active_pk_mb} MB, not >= 50"
 chunks_1m=$(q -c "SELECT count(*) FROM show_chunks('candles_1m')")
 [ "$chunks_1m" -ge 100 ] || die "candles_1m has ${chunks_1m} chunks, not >= 100"
-[ -z "$(off_ts candles_1m "part = 'compressed' OR kind <> 'pk'")" ] || die "candles_1m is not in prod's shape (only its PKs off ts_1m)"
+expect_off none candles_1m "part = 'compressed' OR kind <> 'pk'" "candles_1m is not in prod's shape (only its PKs off ts_1m)"
+# The harness itself: a failing oracle query must fail an assertion, not pass as an empty result.
+if (expect_off none no_such_table true "self-check") 2> /dev/null; then die "a failing placement query passed an assertion"; fi
+ok "harness: a failing placement query fails its assertion"
 ok "seeded: big candles chunk ${big_total_mb} MB compressed, TOAST ${toast_bytes} B, candles_1m ${chunks_1m} chunks, active PK ${active_pk_mb} MB"
 integrity > "$WORK/integrity.before"
 
 # --- 1. Dry run --------------------------------------------------------------------------------------
 
-before=$(for t in $TABLES; do off_ts "$t"; done | md5sum)
+before=$(placement)
 run_move dry -v dry_run=true
 expect_verdict dry "MOVE: INCOMPLETE"
-[ "$(for t in $TABLES; do off_ts "$t"; done | md5sum)" = "$before" ] || die "dry run changed placement"
+after=$(placement)
+[ "$after" = "$before" ] || die "dry run changed placement"
 ! grep -qE '^(SELECT move_chunk|ALTER INDEX|SELECT attach_tablespace)' "$WORK/dry.log" || die "dry run issued an item"
-[ "$(attached candles)" = f ] || die "dry run attached candles"
+expect_eq f "dry run attached candles" attached candles
 ok "dry run: INCOMPLETE, no item issued, placement unchanged"
 
 docker exec "$DB" pg_dump -U candles --format=custom --compress=0 candle_collector > "$WORK/pre-move.dump" 2> /dev/null
 [ -s "$WORK/pre-move.dump" ] || die "pre-move dump is empty"
 
-# --- 6. --stop mid-move: the big chunk is the first move ---------------------------------------------
+# --- 6. --stop during an item: the big chunk's move waits on a held lock --------------------------------
 
-ts_before=$(ts_bytes)
-move stopped -v only=candles &
+( psql_in -q -c "BEGIN; LOCK TABLE $big_chunk IN ACCESS SHARE MODE; SELECT pg_sleep(30); COMMIT;" > /dev/null 2>&1 ) &
+locker=$!
+sleep 1
+move stopped -v only=candles -v lock_wait=60s &
 mover=$!
+waiting=""
 for _ in $(seq 100); do
-    [ "$(q -c "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'move-to-volume' AND query LIKE 'SELECT move_chunk%'")" = 1 ] && break
-    sleep 0.05
+    waiting=$(q -c "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'move-to-volume' AND query LIKE 'SELECT move_chunk%' AND wait_event_type = 'Lock'")
+    [ "$waiting" = 1 ] && break
+    sleep 0.1
 done
-[ "$(q -c "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'move-to-volume' AND query LIKE 'SELECT move_chunk%'")" = 1 ] \
-    || die "--stop: no move_chunk started"
-move stop -v stop=true || die "--stop: the stop run failed"
+[ "$waiting" = 1 ] || die "--stop: the big move never waited on the held lock"
+move stop -v stop=true || { tail -20 "$WORK/stop.log" >&2; die "--stop: the stop run failed"; }
 expect_verdict stop "MOVE: STOPPED"
 rc=0; wait "$mover" || rc=$?
 [ "$rc" = 2 ] || die "--stop: the stopped run's psql exited ${rc}, not 2 (lost connection)"
 [ -z "$(verdict stopped)" ] || die "--stop: the stopped run printed a verdict"
 [ "$(grep -c '^SELECT move_chunk' "$WORK/stopped.log")" = 1 ] || die "--stop: a later item started"
-! grep -q '^Time:' <(sed -n '/^SELECT move_chunk/,$p' "$WORK/stopped.log") || die "--stop: the move finished before the stop; the check needs a bigger chunk"
-[ -n "$(off_ts candles "chunk = '$big_chunk'::regclass AND part = 'compressed' AND kind = 'heap'")" ] || die "--stop: the big chunk moved"
-[ "$(q -c "SELECT count(*) FROM candles WHERE timestamp >= '$big_start' AND timestamp < '$big_end'")" -gt 2000000 ] || die "--stop: the big chunk is not readable"
-ts_after=$(ts_bytes)
-under $(( ts_after - ts_before )) 1048576 || die "--stop: ${ts_after} - ${ts_before} bytes left on ts_1m"
+expect_off some candles "chunk = '$big_chunk'::regclass AND part = 'compressed' AND kind = 'heap'" "--stop: the big chunk moved"
+q -c "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE query LIKE 'BEGIN; LOCK TABLE%' AND pid <> pg_backend_pid()" > /dev/null
+wait "$locker" 2> /dev/null || true
 integrity | cmp -s - "$WORK/integrity.before" || die "--stop: rows changed"
-ok "--stop mid-move: chunk in place and readable, no later item, psql exit 2, no verdict, no files left"
+ok "--stop during an item: it rolled back, no later item started, psql exit 2, no verdict"
 
-# --- 8. Over budget, then the measured moves -------------------------------------------------------
+# --- 8. Over budget mid-copy, then the measured moves ---------------------------------------------------
 
-run_move overbudget -v only=candles -v move_budget=300ms
+ts_before=$(ts_bytes)
+run_move overbudget -v only=candles -v move_budget=50ms
 expect_verdict overbudget "MOVE: INCOMPLETE"
-grep -q 'canceling statement due to statement timeout' "$WORK/overbudget.log" || die "over budget: no statement timeout"
-[ -n "$(off_ts candles "chunk = '$big_chunk'::regclass AND part = 'compressed' AND kind = 'heap'")" ] || die "over budget: the big chunk moved"
+grep -A3 -F "SELECT move_chunk(chunk => '$big_chunk'" "$WORK/overbudget.log" | grep -q 'canceling statement due to statement timeout' \
+    || die "over budget: the big chunk's move was not cancelled by its budget"
+expect_off some candles "chunk = '$big_chunk'::regclass AND part = 'compressed' AND kind = 'heap'" "over budget: the big chunk moved"
+big_rows=$(q -c "SELECT count(*) FROM candles WHERE timestamp >= '$big_start' AND timestamp < '$big_end'")
+[ "$big_rows" -gt 2000000 ] || die "over budget: the big chunk reads ${big_rows} rows"
 integrity | cmp -s - "$WORK/integrity.before" || die "over budget: rows changed"
-ok "over budget: the big move was cancelled and rolled back, INCOMPLETE"
+# Whatever smaller chunk moves got through count toward ts_1m's growth; the cancelled copy must add nothing.
+ts_moved=$(q <<'SQL'
+SELECT coalesce(sum(pg_total_relation_size(r.oid)), 0)
+FROM _timescaledb_catalog.chunk x JOIN pg_class r ON r.oid = format('%I.%I', x.schema_name, x.table_name)::regclass
+WHERE r.reltablespace = (SELECT oid FROM pg_tablespace WHERE spcname = 'ts_1m')
+  AND x.hypertable_id IN (SELECT id FROM _timescaledb_catalog.hypertable WHERE table_name = 'candles'
+                          UNION SELECT compressed_hypertable_id FROM _timescaledb_catalog.hypertable WHERE table_name = 'candles');
+SQL
+)
+ts_after=$(ts_bytes)
+under $(( ts_after - ts_before )) $(( ts_moved + 8388608 )) \
+    || die "over budget: ts_1m grew $(( ts_after - ts_before )) bytes for ${ts_moved} bytes of moved candles chunks; the cancelled copy left files"
+ok "over budget: the big move was cancelled mid-copy and rolled back, readable, no files left, INCOMPLETE"
 
 newest_candle=$(q -c "SELECT max(timestamp) FROM candles WHERE symbol = 'BTC/USDT:USDT'")
 timed_loop read_big "SELECT count(*) FROM candles WHERE timestamp >= '$big_start' AND timestamp < '$big_start'::timestamptz + interval '1 hour';" 300
 timed_loop write_active "INSERT INTO candles VALUES ('binance','perp','W','W/USDT:USDT','WUSDT','5m', '$newest_candle'::timestamptz - random() * interval '1 day', 1,1,1,1,1,NULL,NULL) ON CONFLICT DO NOTHING;" 300
-sleep 1
+loops_started read_big write_active
 run_move candles -v only=candles
-wait
+loops_outlasted "measured candles"
 move_ms=$(item_ms candles '^SELECT move_chunk')
-[ -z "$(off_ts candles "is_compressed")" ] || die "measured candles: a compressed chunk is still off ts_1m"
+expect_off none candles "is_compressed" "measured candles: a compressed chunk is still off ts_1m"
 under "$move_ms" 120000 || die "measured candles: the longest move took ${move_ms} ms, over its 120 s budget"
-read_ms=$(cat "$WORK/read_big.max"); write_ms=$(cat "$WORK/write_active.max")
+read_ms=$(loop_max read_big 300)
+write_ms=$(loop_max write_active 300)
 under "$read_ms" "$(( ${move_ms%.*} + 2000 ))" || die "measured candles: a reader of the moving chunk waited ${read_ms} ms (move ${move_ms} ms)"
 under "$write_ms" 1000 || die "measured candles: a writer of another chunk waited ${write_ms} ms"
 ok "compressed move: longest ${move_ms} ms; reader of that chunk ${read_ms} ms; writer of another chunk ${write_ms} ms"
@@ -267,16 +339,17 @@ ok "compressed move: longest ${move_ms} ms; reader of that chunk ${read_ms} ms; 
 newest_1m=$(q -c "SELECT max(timestamp) FROM candles_1m")
 timed_loop read_1m "SELECT count(*) FROM candles_1m WHERE timestamp > '$newest_1m'::timestamptz - interval '10 minutes';" 300
 timed_loop write_1m "INSERT INTO candles_1m VALUES ('binance','perp','W','W/USDT:USDT','WUSDT','1m', '$newest_1m'::timestamptz - random() * interval '10 hours', 1,1,1,1,1,NULL,NULL) ON CONFLICT DO NOTHING;" 300
-sleep 1
+loops_started read_1m write_1m
 run_move pks -v only=candles_1m
-wait
+loops_outlasted "measured PKs"
 pk_ms=$(item_ms pks '^ALTER INDEX _timescaledb_internal')
 table_pk_ms=$(item_ms pks '^ALTER INDEX candles_1m_pkey')
-[ "$(pk_on_ts candles_1m)" = t ] || die "measured PKs: the candles_1m PK is off ts_1m"
-[ -z "$(off_ts candles_1m)" ] || die "measured PKs: candles_1m still has relations off ts_1m"
+expect_eq t "measured PKs: the candles_1m PK is off ts_1m" pk_on_ts candles_1m
+expect_off none candles_1m true "measured PKs: candles_1m still has relations off ts_1m"
 under "$pk_ms" 30000 || die "measured PKs: the longest chunk PK move took ${pk_ms} ms, over 30 s"
 under "$table_pk_ms" 10000 || die "measured PKs: the hypertable PK step took ${table_pk_ms} ms, over 10 s"
-read_ms=$(cat "$WORK/read_1m.max"); write_ms=$(cat "$WORK/write_1m.max")
+read_ms=$(loop_max read_1m 300)
+write_ms=$(loop_max write_1m 300)
 under "$write_ms" "$(( ${pk_ms%.*} + 2000 ))" || die "measured PKs: an active-chunk writer waited ${write_ms} ms (PK move ${pk_ms} ms)"
 under "$read_ms" "$(( ${pk_ms%.*} + 2000 ))" || die "measured PKs: an active-chunk reader waited ${read_ms} ms (PK move ${pk_ms} ms)"
 ok "PK moves: longest chunk PK ${pk_ms} ms (active ${active_pk_mb} MB), hypertable PK ${table_pk_ms} ms over ${chunks_1m} chunks; writer ${write_ms} ms, reader ${read_ms} ms"
@@ -295,8 +368,8 @@ sleep 1
 run_move run1-held -v lock_wait=1s
 expect_verdict run1-held "MOVE: INCOMPLETE"
 grep -q 'canceling statement due to lock timeout' "$WORK/run1-held.log" || die "run 1 (held): no lock timeout"
-[ -n "$(off_ts premium_index "chunk = '$held'::regclass")" ] || die "run 1 (held): the locked chunk moved"
-[ -z "$(off_ts premium_index "is_compressed AND chunk <> '$held'::regclass")" ] || die "run 1 (held): other premium_index chunks did not move"
+expect_off some premium_index "chunk = '$held'::regclass" "run 1 (held): the locked chunk moved"
+expect_off none premium_index "is_compressed AND chunk <> '$held'::regclass" "run 1 (held): other premium_index chunks did not move"
 wait "$locker"
 ok "held lock: that item timed out, the rest moved, INCOMPLETE"
 
@@ -306,18 +379,17 @@ run_move run1
 funding_date=$(q -c "SELECT to_char(max(range_end) + interval '8 days', 'YYYY-MM-DD') FROM timescaledb_information.chunks WHERE hypertable_name <> 'candles_1m' AND NOT is_compressed")
 expect_verdict run1 "MOVE: PENDING ${funding_date}"
 for t in $TABLES; do
-    [ "$(attached "$t")" = t ] || die "run 1: ${t} is not attached"
-    [ -z "$(off_ts "$t" "is_compressed")" ] || die "run 1: ${t} has a compressed chunk off ts_1m: $(off_ts "$t" "is_compressed" | head -3)"
-    stray=$(off_ts "$t" "NOT is_compressed" | awk '{print $1}' | sort -u)
-    for c in $stray; do
-        [ "$(q -c "SELECT reltablespace = 0 FROM pg_class WHERE oid = '$c'::regclass")" = t ] \
-            || die "run 1: ${t} ${c} is partly moved"
+    expect_eq t "run 1: ${t} is not attached" attached "$t"
+    expect_off none "$t" "is_compressed" "run 1: ${t} has a compressed chunk off ts_1m"
+    stray=$(off_ts "$t" "NOT is_compressed") || die "run 1: the placement query failed for ${t}"
+    for c in $(awk '{print $1}' <<< "$stray" | sort -u); do
+        expect_eq t "run 1: ${t} ${c} is partly moved" q -c "SELECT reltablespace = 0 FROM pg_class WHERE oid = '$c'::regclass"
     done
 done
 for t in candles funding_rates open_interest hl_asset_ctxs premium_index; do
-    [ "$(pk_on_ts "$t")" = f ] || die "run 1: ${t}'s PK moved while it has pending chunks"
+    expect_eq f "run 1: ${t}'s PK moved while it has pending chunks" pk_on_ts "$t"
 done
-[ "$(pk_on_ts candles_1m)" = t ] || die "run 1: candles_1m's PK is off ts_1m"
+expect_eq t "run 1: candles_1m's PK is off ts_1m" pk_on_ts candles_1m
 sed -n '/^=== Pending chunks/,/^===/p' "$WORK/run1.log" | grep -q '_hyper_' || die "run 1: no pending chunk listed"
 integrity | cmp -s - "$WORK/integrity.run1" || die "run 1: rows changed"
 ok "run 1: every compressed chunk whole on ts_1m, pending chunks untouched, PENDING ${funding_date}, rows unchanged"
@@ -326,9 +398,9 @@ ok "run 1: every compressed chunk whole on ts_1m, pending chunks untouched, PEND
 
 q -c "INSERT INTO open_interest VALUES ('binance','BTC','BTC/USDT:USDT', now() + interval '15 days', 1, 1)" > /dev/null
 new=$(q -c "SELECT c FROM show_chunks('open_interest') c ORDER BY 1 DESC LIMIT 1")
-[ "$(off_ts open_interest "chunk = '$new'::regclass")" = "$new chunk pk" ] || die "new chunk: placement $(off_ts open_interest "chunk = '$new'::regclass")"
+expect_eq "$new chunk pk" "new chunk: placement" off_ts open_interest "chunk = '$new'::regclass"
 q -c "SELECT compress_chunk('$new')" > /dev/null
-[ "$(off_ts open_interest "chunk = '$new'::regclass")" = "$new chunk pk" ] || die "new chunk: compressed placement $(off_ts open_interest "chunk = '$new'::regclass")"
+expect_eq "$new chunk pk" "new chunk: compressed placement" off_ts open_interest "chunk = '$new'::regclass"
 ok "new chunk after the attachment: heap and indexes on ts_1m (PK follows the hypertable's), compresses onto ts_1m"
 
 q -c "INSERT INTO open_interest VALUES ('binance','BTC','BTC/USDT:USDT', now() + interval '22 days', 1, 1)" > /dev/null
@@ -338,11 +410,11 @@ racer=$!
 sleep 1
 run_move race -v lock_wait=1s
 expect_verdict race "MOVE: INCOMPLETE"
-[ "$(off_ts open_interest "chunk = '$new'::regclass")" = "" ] || die "race: the earlier new chunk's PK did not move"
+expect_off none open_interest "chunk = '$new'::regclass" "race: the earlier new chunk's PK did not move"
 wait "$racer" || die "race: the compression failed: $(cat "$WORK/race.log")"
 run_move after-race
 expect_verdict after-race "MOVE: PENDING ${funding_date}"
-[ "$(off_ts open_interest "chunk = '$racing'::regclass")" = "" ] || die "after race: the raced chunk is off ts_1m"
+expect_off none open_interest "chunk = '$racing'::regclass" "after race: the raced chunk is off ts_1m"
 ok "compression race: the raced item waited out, INCOMPLETE; after the compression a rerun placed it"
 
 # --- 4. Pass 2: the pending chunks compress, then move -------------------------------------------------
@@ -355,10 +427,10 @@ integrity > "$WORK/integrity.pass2"
 run_move run2
 expect_verdict run2 "MOVE: DONE"
 for t in $TABLES; do
-    [ -z "$(off_ts "$t")" ] || die "run 2: ${t} has relations off ts_1m: $(off_ts "$t" | head -3)"
+    expect_off none "$t" true "run 2: ${t} has relations off ts_1m"
 done
 for t in candles candles_1m funding_rates open_interest hl_asset_ctxs premium_index; do
-    [ "$(pk_on_ts "$t")" = t ] || die "run 2: ${t}'s PK is off ts_1m"
+    expect_eq t "run 2: ${t}'s PK is off ts_1m" pk_on_ts "$t"
 done
 integrity | cmp -s - "$WORK/integrity.pass2" || die "run 2: rows changed"
 run_move run3
@@ -366,7 +438,7 @@ expect_verdict run3 "MOVE: DONE"
 ! grep -qE '^(SELECT move_chunk|ALTER INDEX)' "$WORK/run3.log" || die "run 3 issued an item"
 q -c "INSERT INTO candles VALUES ('binance','perp','BTC','BTC/USDT:USDT','BTCUSDT','5m', now() + interval '30 days', 1,1,1,1,1,NULL,NULL)" > /dev/null
 newest=$(q -c "SELECT c FROM show_chunks('candles') c ORDER BY 1 DESC LIMIT 1")
-[ -z "$(off_ts candles "chunk = '$newest'::regclass")" ] || die "after DONE: a new chunk has $(off_ts candles "chunk = '$newest'::regclass") off ts_1m"
+expect_off none candles "chunk = '$newest'::regclass" "after DONE: a new chunk has relations off ts_1m"
 ok "pass 2: DONE, every relation and hypertable PK on ts_1m, rows unchanged; run 3 issues nothing; a new chunk lands whole on ts_1m"
 
 # --- 8b. A lost attachment ------------------------------------------------------------------------------
@@ -376,18 +448,19 @@ run_move detached -v dry_run=true
 expect_verdict detached "MOVE: INCOMPLETE"
 run_move reattach
 expect_verdict reattach "MOVE: DONE"
-[ "$(attached premium_index)" = t ] || die "reattach: premium_index is not attached"
+expect_eq t "reattach: premium_index is not attached" attached premium_index
 ok "lost attachment: INCOMPLETE, and a run attaches it again"
 
 # --- 9. Through pg_dump/pg_restore ------------------------------------------------------------------
 
 docker exec "$DB" pg_dump -U candles --format=custom --compress=0 candle_collector > "$WORK/post-move.dump" 2> /dev/null
 integrity > "$WORK/integrity.post"
-restore_into() {  # restore_into <name> <dump>: a fresh target like the drill's, $DB pointed at it
-    local name="cc-move-check-$1"
+# restore_into <container> <dump>: a fresh target like the drill's. The caller registers the container for
+# cleanup and points DB at it.
+restore_into() {
+    local name=$1
     docker rm -fv "$name" > /dev/null 2>&1 || true
     docker run -d --name "$name" -e POSTGRES_USER=candles -e POSTGRES_PASSWORD=check -v "$WORK:/work:ro" "$IMAGE" > /dev/null
-    CONTAINERS+=("$name")
     wait_ready "$name"; sleep 2; wait_ready "$name"
     make_tablespace "$name"
     docker exec -i "$name" psql -X -q -U candles -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE candle_collector TEMPLATE template0' > /dev/null
@@ -396,28 +469,32 @@ restore_into() {  # restore_into <name> <dump>: a fresh target like the drill's,
     docker exec "$name" pg_restore -U candles -d candle_collector --exit-on-error "/work/$2" \
         || die "restore of $2 failed"
     docker exec -i "$name" psql -X -q -U candles -d candle_collector -v ON_ERROR_STOP=1 -c 'SELECT timescaledb_post_restore()' > /dev/null
-    DB="$name"
-    pause_jobs
 }
-restore_into post post-move.dump
+CONTAINERS+=(cc-move-check-post)
+restore_into cc-move-check-post post-move.dump
+DB=cc-move-check-post
+pause_jobs
 run_move restored-post -v dry_run=true
 expect_verdict restored-post "MOVE: DONE"
 integrity | cmp -s - "$WORK/integrity.post" || die "restored post-move: rows differ"
 q -c "INSERT INTO open_interest VALUES ('binance','BTC','BTC/USDT:USDT', now() + interval '40 days', 1, 1)" > /dev/null
 newest=$(q -c "SELECT c FROM show_chunks('open_interest') c ORDER BY 1 DESC LIMIT 1")
-[ -z "$(off_ts open_interest "chunk = '$newest'::regclass")" ] || die "restored post-move: a new chunk has $(off_ts open_interest "chunk = '$newest'::regclass") off ts_1m"
+expect_off none open_interest "chunk = '$newest'::regclass" "restored post-move: a new chunk has relations off ts_1m"
 ok "post-move dump restored: DONE, rows equal, a new chunk lands whole on ts_1m"
 
-restore_into pre pre-move.dump
+CONTAINERS+=(cc-move-check-pre)
+restore_into cc-move-check-pre pre-move.dump
+DB=cc-move-check-pre
+pause_jobs
 integrity | cmp -s - "$WORK/integrity.before" || die "restored pre-move: rows differ"
 # pg_restore leaves the attachment id sequence at its start, behind candles_1m's restored attachment.
-[ "$(q -c "SELECT (SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END FROM _timescaledb_catalog.tablespace_id_seq) <= max(id) FROM _timescaledb_catalog.tablespace")" = t ] \
-    || die "restored pre-move: the attachment id sequence is not behind; the collision check would be vacuous"
+expect_eq t "restored pre-move: the attachment id sequence is not behind; the collision check would be vacuous" \
+    q -c "SELECT (SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END FROM _timescaledb_catalog.tablespace_id_seq) <= max(id) FROM _timescaledb_catalog.tablespace"
 pre_date=$(q -c "SELECT to_char(max(range_end) + interval '8 days', 'YYYY-MM-DD') FROM timescaledb_information.chunks WHERE hypertable_name <> 'candles_1m' AND NOT is_compressed")
 run_move restored-pre
 expect_verdict restored-pre "MOVE: PENDING ${pre_date}"
 for t in $TABLES; do
-    [ -z "$(off_ts "$t" "is_compressed")" ] || die "restored pre-move: ${t} has a compressed chunk off ts_1m"
+    expect_off none "$t" "is_compressed" "restored pre-move: ${t} has a compressed chunk off ts_1m"
 done
 integrity | cmp -s - "$WORK/integrity.before" || die "restored pre-move: rows changed by the move"
 ok "pre-move dump restored (attachment id sequence behind), then moved in one run: PENDING ${pre_date}, compressed chunks on ts_1m, rows unchanged"

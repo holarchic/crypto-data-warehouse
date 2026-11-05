@@ -4,9 +4,10 @@
 -- from the catalog, ending in exactly one line `MOVE: DONE`, `MOVE: PENDING <date>`, `MOVE: INCOMPLETE`
 -- or, for a stop request, `MOVE: STOPPED`.
 --
--- Each move is one autocommit statement issued by \gexec with ON_ERROR_STOP off, so a lock timeout, a
--- budget overrun or any other failure rolls back that item alone; the report then shows it as left.
--- Everything else (preflight, the view, the report) runs with ON_ERROR_STOP on and fails the run.
+-- Each move is one autocommit statement issued by \gexec. ON_ERROR_STOP is off only around a generating
+-- query and its \gexec, so a lock timeout, a budget overrun or any other failure there rolls back that
+-- item alone and the report shows it as left. Everything else (preflight, the views, each budget, the
+-- sequence repair, the report) runs with ON_ERROR_STOP on and fails the run.
 \set ON_ERROR_STOP on
 \set AUTOCOMMIT on
 \if :{?ts} \else \set ts ts_1m \endif
@@ -116,7 +117,6 @@ JOIN pg_index i ON i.indrelid = format('%I.%I', h.hypertable_schema, h.hypertabl
 JOIN pg_class c ON c.oid = i.indexrelid;
 
 \if :dry_run \else
-\set ON_ERROR_STOP off
 \timing on
 \set ECHO queries
 
@@ -128,16 +128,19 @@ SELECT setval('_timescaledb_catalog.tablespace_id_seq', max(id))
 FROM _timescaledb_catalog.tablespace
 HAVING max(id) >= (SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END
                    FROM _timescaledb_catalog.tablespace_id_seq);
+\set ON_ERROR_STOP off
 SELECT format('SELECT attach_tablespace(%L, %L, if_not_attached => true)', :'ts',
               format('%I.%I', hypertable_schema, hypertable_name))
 FROM timescaledb_information.hypertables
 WHERE :'only' IN ('', hypertable_name)
 ORDER BY hypertable_name
 \gexec
+\set ON_ERROR_STOP on
 
 -- 2. Each compressed chunk with anything but its own PK off the tablespace moves whole, oldest first.
 --    A compressed chunk whose only stray is its (8 kB) PK is left to step 3, not rewritten.
 SET statement_timeout = :'move_budget';
+\set ON_ERROR_STOP off
 SELECT format('SELECT move_chunk(chunk => %L, destination_tablespace => %L, index_destination_tablespace => %L)',
               chunk, :'ts', :'ts')
 FROM chunk_rel
@@ -145,18 +148,22 @@ WHERE is_compressed AND NOT on_ts AND NOT (part = 'chunk' AND kind = 'pk') AND :
 GROUP BY chunk, range_start
 ORDER BY range_start, chunk
 \gexec
+\set ON_ERROR_STOP on
 
 -- 3. Each chunk PK still off the tablespace, on a chunk whose heap is on it.
 SET statement_timeout = :'pk_budget';
+\set ON_ERROR_STOP off
 SELECT format('ALTER INDEX %s SET TABLESPACE %I', rel, :'ts')
 FROM chunk_rel
 WHERE part = 'chunk' AND kind = 'pk' AND NOT on_ts AND NOT pending AND :'only' IN ('', hypertable_name)
 ORDER BY range_start, rel
 \gexec
+\set ON_ERROR_STOP on
 
 -- 4. The hypertable's PK, once every chunk PK is on the tablespace: the change recurses into every
 --    chunk PK in one transaction, so it must find nothing to copy.
 SET statement_timeout = :'table_pk_budget';
+\set ON_ERROR_STOP off
 SELECT format('ALTER INDEX %s SET TABLESPACE %I', t.rel, :'ts')
 FROM table_pk t
 WHERE NOT t.on_ts AND :'only' IN ('', t.hypertable_name)
@@ -164,11 +171,11 @@ WHERE NOT t.on_ts AND :'only' IN ('', t.hypertable_name)
                     AND c.hypertable_name = t.hypertable_name AND c.part = 'chunk' AND c.kind = 'pk' AND NOT c.on_ts)
 ORDER BY t.hypertable_name
 \gexec
+\set ON_ERROR_STOP on
 
 \unset ECHO
 \timing off
 RESET statement_timeout;
-\set ON_ERROR_STOP on
 \endif
 
 -- Report. Sizes need a lock on each relation, so the report waits out a running compression.

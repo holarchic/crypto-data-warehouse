@@ -43,9 +43,13 @@ status=0
 "${DB_TOOL[@]}" psql -X -v dry_run="$dry_run" -v stop="$stop" -v only="$only" \
     < "$SCRIPT_DIR/move-to-volume.sql" 2>&1 | tee "$log" || status=$?
 
-markers=$(grep -cE '^MOVE: (DONE|PENDING [0-9]{4}-[0-9]{2}-[0-9]{2}|INCOMPLETE|STOPPED)$' "$log" || true)
-if [ "$markers" -ne 1 ]; then
-    echo "move-to-volume: FAIL (psql exit ${status}; expected one verdict line, found ${markers})" >&2
+# Exactly one line may start with `MOVE: `, it must be a verdict, and psql must have exited 0; the exit
+# status comes from that same line.
+markers=$(grep -E '^MOVE: ' "$log" || true)
+count=$(grep -c . <<< "$markers" || true)
+if [ "$status" -ne 0 ] || [ "$count" -ne 1 ] \
+        || ! grep -qxE 'MOVE: (DONE|PENDING [0-9]{4}-[0-9]{2}-[0-9]{2}|INCOMPLETE|STOPPED)' <<< "$markers"; then
+    echo "move-to-volume: FAIL (psql exit ${status}; expected one verdict line, found ${count})" >&2
     exit 1
 fi
-grep -qxE 'MOVE: (DONE|PENDING .*|STOPPED)' "$log"
+[ "$markers" != "MOVE: INCOMPLETE" ]

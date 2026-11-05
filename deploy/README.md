@@ -35,7 +35,7 @@
 | DB shell | `docker compose exec db psql -U candles candle_collector` |
 | Migrations | `./scripts/migrate.sh --status` shows what is applied and pending; `./scripts/migrate.sh` applies the pending ones in order, each in one transaction with its `schema_migrations` row. A new schema change is a new `db/migrations/NNN-<name>.sql`; `db/init.sql` is frozen at the 001–013 baseline |
 | Backup DB (local dump) | `./scripts/backup.sh` |
-| Restore DB (local dump) | Stop the collectors, api and monitor, then `./scripts/restore.sh backups/<file>.dump`. It recreates `candle_collector` from the dump with the Disaster recovery steps: a fresh database, a strict restore, and migration 013 before the scheduler restarts. Then `./scripts/migrate.sh --status` (`--adopt` first for a dump taken before the ledger) and `./scripts/migrate.sh`, then `./scripts/move-to-volume.sh` (Volume placement), before starting the services again |
+| Restore DB (local dump) | Stop the collectors, api and monitor, then `./scripts/restore.sh backups/<file>.dump`. It recreates `candle_collector` from the dump with the Disaster recovery steps: a fresh database, a strict restore, and migration 013 before the scheduler restarts. Then `./scripts/migrate.sh --status` (`--adopt` first for a dump taken before the ledger) and `./scripts/migrate.sh`, then, on an install with the volume tablespace, `./scripts/move-to-volume.sh` (Volume placement), before starting the services again |
 | Verify compression | `./scripts/verify-compression.sh` |
 
 ## API Queries

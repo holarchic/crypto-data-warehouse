@@ -103,6 +103,7 @@ def test_exit_status_follows_the_verdict(host, verdict, code):
     "MOVE: DONE\nMOVE: DONE",                      # more than one verdict
     "MOVE: PENDING soon",                          # a malformed date
     " MOVE: DONE",                                 # not a whole line
+    "MOVE: INCOMPLETE\nMOVE: PENDING soon",          # a verdict plus a malformed one
 ])
 def test_a_missing_duplicate_or_malformed_verdict_fails(host, out):
     result = run(host, out=out)
@@ -114,3 +115,9 @@ def test_a_lost_connection_fails_even_after_output(host):
     result = run(host, out="ALTER INDEX\nconnection to server was lost", exit_code=2)
     assert result.returncode == 1
     assert "psql exit 2" in result.stderr
+
+
+def test_a_failed_psql_fails_even_with_a_valid_verdict(host):
+    result = run(host, out="MOVE: DONE", exit_code=3)
+    assert result.returncode == 1
+    assert "psql exit 3" in result.stderr
