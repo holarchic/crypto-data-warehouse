@@ -1,4 +1,6 @@
-"""Funding rate collection: one thread per exchange, polls every hour.
+"""Funding rate collection: one thread per exchange, a cycle every hour at :10. Binance reads all
+symbols in one walk; the other venues read per symbol, and only the symbols whose next settlement
+is due (`is_due`).
 
 Every row is a settlement as the venue's funding-history endpoint records it: the settlement time
 truncated to the whole second, the settled rate, and `interval_hours`, the gap to the symbol's
@@ -32,6 +34,12 @@ log = logging.getLogger(__name__)
 HOUR_MS = 3_600_000
 SEED_LOOKBACK_MS = 100 * HOUR_MS  # a symbol with no recent stored settlement starts this far back
 CURSOR_WINDOW_MS = 7 * 24 * HOUR_MS  # stored settlements older than this are not cursors
+# A symbol's next settlement is due its stored interval after its newest one, but never more than 8 h
+# (the longest any venue uses): the row after a halt carries the halt's gap as its interval.
+MAX_DUE_INTERVAL_H = 8
+# Each cycle starts 10 min past the hour, clear of the candle loops' top-of-hour burst on the shared
+# limiter (T-038), and late enough that a venue has its settlement in history.
+FUNDING_POLL_OFFSET_S = 600
 
 INSERT_FUNDING_SQL = """
     INSERT INTO funding_rates (exchange, asset_id, symbol, timestamp, rate, predicted_rate, interval_hours)
@@ -41,10 +49,10 @@ INSERT_FUNDING_SQL = """
 """
 
 STORED_CURSORS_SQL = """
-    SELECT symbol, (extract(epoch FROM max(timestamp)) * 1000)::bigint
+    SELECT DISTINCT ON (symbol) symbol, (extract(epoch FROM timestamp) * 1000)::bigint, interval_hours
     FROM funding_rates
     WHERE exchange = %(exchange)s AND timestamp > now() - %(window_ms)s * interval '1 millisecond'
-    GROUP BY symbol
+    ORDER BY symbol, timestamp DESC
 """
 
 
@@ -64,6 +72,14 @@ class MalformedRecord(FundingFetchError):
 class Settlement:
     ts_ms: int  # settlement time truncated to the whole second
     rate: float
+
+
+@dataclass(frozen=True)
+class Cursor:
+    """A symbol's newest stored settlement: where its next poll starts, and when it is next due."""
+
+    ts_ms: int
+    interval_hours: int | None
 
 
 @dataclass(frozen=True)
@@ -276,11 +292,20 @@ def funding_rows(instrument: Instrument, exchange_name: str, prev_ts_ms: int | N
     return rows
 
 
-def stored_cursors(conn, exchange_name: str) -> dict[str, int]:
-    """Each symbol's newest stored settlement (ms) within the last CURSOR_WINDOW_MS."""
+def stored_cursors(conn, exchange_name: str) -> dict[str, Cursor]:
+    """Each symbol's newest stored settlement within the last CURSOR_WINDOW_MS, with that row's interval."""
     with conn.cursor() as cur:
         cur.execute(STORED_CURSORS_SQL, {"exchange": exchange_name, "window_ms": CURSOR_WINDOW_MS})
-        return {symbol: ts for symbol, ts in cur.fetchall()}
+        return {symbol: Cursor(ts, interval) for symbol, ts, interval in cur.fetchall()}
+
+
+def is_due(cursor: Cursor | None, now_ms: int) -> bool:
+    """Whether a symbol's next settlement may have happened: always, unless its newest stored one
+    plus its interval (at most MAX_DUE_INTERVAL_H) is still ahead. A due symbol whose settlement isn't
+    in the venue's history yet stays due, since its cursor doesn't move."""
+    if cursor is None or cursor.interval_hours is None:
+        return True
+    return cursor.ts_ms + min(cursor.interval_hours, MAX_DUE_INTERVAL_H) * HOUR_MS <= now_ms
 
 
 def _insert_funding(conn, rows: list[FundingRow]) -> int:
@@ -298,7 +323,8 @@ def _insert_funding(conn, rows: list[FundingRow]) -> int:
 
 def _poll_binance(exchange, config, conn, instruments, cursors, now_ms, call) -> int:
     """One all-symbols walk from the oldest active cursor, then each active symbol's new rows."""
-    since = min(cursors[i.symbol] + 1000 if i.symbol in cursors else now_ms - SEED_LOOKBACK_MS for i in instruments)
+    since = min(cursors[i.symbol].ts_ms + 1000 if i.symbol in cursors else now_ms - SEED_LOOKBACK_MS
+                for i in instruments)
     try:
         by_symbol = fetch_binance_all(exchange, max(since, now_ms - CURSOR_WINDOW_MS), call)
     except Exception as exc:
@@ -313,8 +339,9 @@ def _poll_binance(exchange, config, conn, instruments, cursors, now_ms, call) ->
             log.warning("[%s/funding] No market for %s: %s", config.name, instrument.symbol, exc)
             continue
         cursor = cursors.get(instrument.symbol)
-        fresh = [s for s in by_symbol.get(venue_symbol, []) if cursor is None or s.ts_ms > cursor]
-        rows += funding_rows(instrument, config.name, cursor, fresh)
+        prev_ts = cursor.ts_ms if cursor is not None else None
+        fresh = [s for s in by_symbol.get(venue_symbol, []) if prev_ts is None or s.ts_ms > prev_ts]
+        rows += funding_rows(instrument, config.name, prev_ts, fresh)
 
     # A db restart here would otherwise raise out of funding_loop and kill the thread (T-014).
     try:
@@ -326,16 +353,19 @@ def _poll_binance(exchange, config, conn, instruments, cursors, now_ms, call) ->
 
 
 def _poll_per_symbol(exchange, config, conn, instruments, cursors, now_ms, call) -> int:
-    """Each active symbol from its newest stored settlement. A failed symbol writes nothing and
-    keeps its cursor, so the next hour retries the same range."""
+    """Each due active symbol from its newest stored settlement; a symbol not due costs no request.
+    A failed symbol writes nothing and keeps its cursor, so the next hour retries the same range."""
+    due = [i for i in instruments if is_due(cursors.get(i.symbol), now_ms)]
+    log.info("[%s/funding] %d of %d symbols due", config.name, len(due), len(instruments))
     inserted = 0
-    for instrument in instruments:
+    for instrument in due:
         cursor = cursors.get(instrument.symbol)
-        since = cursor + 1000 if cursor is not None else now_ms - SEED_LOOKBACK_MS
+        prev_ts = cursor.ts_ms if cursor is not None else None
+        since = prev_ts + 1000 if prev_ts is not None else now_ms - SEED_LOOKBACK_MS
         try:
             market = market_params(exchange, config.name, instrument.symbol)
             settlements = fetch_symbol_history(exchange, config.name, market, since, now_ms, call)
-            inserted += _insert_funding(conn, funding_rows(instrument, config.name, cursor, settlements))
+            inserted += _insert_funding(conn, funding_rows(instrument, config.name, prev_ts, settlements))
         except RETRIABLE_EXCEPTIONS as exc:
             log.warning("[%s/funding] Retriable error on %s: %s", config.name, instrument.symbol, exc)
             if conn.closed:
@@ -366,11 +396,12 @@ def poll_settled(exchange, config: ExchangeConfig, conn, instruments: list[Instr
 
 
 def _sleep_until_next_hour():
-    """Sleep until the next hour boundary + 60s buffer."""
+    """Sleep until FUNDING_POLL_OFFSET_S past the next hour. Always the next hour, never this hour's
+    :10, so a cycle that ends before :10 doesn't run twice in one hour."""
     now = time.time()
-    next_hour = (now // 3600 + 1) * 3600 + 60
-    sleep_s = next_hour - now
-    log.info("[funding] Sleeping %.0fs until next hour boundary", sleep_s)
+    next_poll = (now // 3600 + 1) * 3600 + FUNDING_POLL_OFFSET_S
+    sleep_s = next_poll - now
+    log.info("[funding] Sleeping %.0fs until :%02d past the next hour", sleep_s, FUNDING_POLL_OFFSET_S // 60)
     time.sleep(sleep_s)
 
 

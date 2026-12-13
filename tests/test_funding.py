@@ -11,6 +11,7 @@ import funding
 import pytest
 from funding import (
     HOUR_MS,
+    Cursor,
     FullPage,
     FundingRow,
     MalformedRecord,
@@ -223,10 +224,10 @@ def test_rows_never_carry_a_predicted_rate():
 # --- poll_settled ---
 
 class PollConn(RecordingConn):
-    """Answers the cursor query with `cursors` (symbol -> ms) and counts each insert as one row."""
+    """Answers the cursor query with `cursors` (symbol -> Cursor) and counts each insert as one row."""
 
     def __init__(self, cursors):
-        super().__init__(rows=list(cursors.items()))
+        super().__init__(rows=[(symbol, c.ts_ms, c.interval_hours) for symbol, c in cursors.items()])
 
     def execute(self, sql, params=None):
         super().execute(sql, params)
@@ -268,7 +269,8 @@ def test_binance_poll_walks_from_the_oldest_active_cursor_and_inserts_only_newer
         return [{"symbol": s, "fundingTime": t, "fundingRate": str(r)}
                 for s, rows in history.items() for t, r in rows if t >= int(q["startTime"])]
 
-    cursors = {"BTC/USDT:USDT": T0 + 12 * HOUR_MS, "ETH/USDT:USDT": T0 + 8 * HOUR_MS}
+    # ETH isn't due until T0 + 32 h: Binance's one walk still starts from its cursor.
+    cursors = {"BTC/USDT:USDT": Cursor(T0 + 12 * HOUR_MS, 4), "ETH/USDT:USDT": Cursor(T0 + 8 * HOUR_MS, 24)}
     inserted, conn = poll(monkeypatch, "binance", fake, [BTC, ETH], cursors, now, BIN_MARKETS)
     assert requests == [{"startTime": str(T0 + 8 * HOUR_MS + 1000), "limit": "1000"}]
     rows = conn.inserted()
@@ -290,7 +292,7 @@ def test_binance_poll_new_symbol_reaches_back_100h_and_never_past_7_days(monkeyp
     poll(monkeypatch, "binance", fake, [NEW], {}, now, BIN_MARKETS)
     assert requests == [str(now - 100 * HOUR_MS)]
     requests.clear()
-    stale = {"NEW/USDT:USDT": now - 200 * HOUR_MS}
+    stale = {"NEW/USDT:USDT": Cursor(now - 200 * HOUR_MS, 8)}
     poll(monkeypatch, "binance", fake, [NEW], stale, now, BIN_MARKETS)
     assert requests == [str(now - 168 * HOUR_MS)]
 
@@ -299,11 +301,84 @@ def test_per_symbol_poll_starts_one_second_after_the_cursor(monkeypatch):
     now = T0 + 10 * HOUR_MS
     fake = FakeVenue("hyperliquid", hourly(10))
     markets = {"BTC/USDT:USDT": {"baseName": "BTC"}}
-    _, conn = poll(monkeypatch, "hyperliquid", fake, [BTC], {"BTC/USDT:USDT": T0 + 7 * HOUR_MS}, now, markets)
+    _, conn = poll(monkeypatch, "hyperliquid", fake, [BTC], {"BTC/USDT:USDT": Cursor(T0 + 7 * HOUR_MS, 1)}, now, markets)
     assert fake.requests[0]["startTime"] == T0 + 7 * HOUR_MS + 1000
     assert [(r["timestamp"] * 1000, r["interval_hours"]) for r in conn.inserted()] == [
         (T0 + 8 * HOUR_MS, 1), (T0 + 9 * HOUR_MS, 1)]
     assert all(r["endTime"] - r["startTime"] < 18 * HOUR_MS for r in fake.requests)
+
+
+@pytest.mark.parametrize("cursor, now, due", [
+    (None, T0, True),                                           # no stored settlement
+    (Cursor(T0, None), T0 + 1000, True),                        # no known interval
+    (Cursor(T0, 8), T0 + 8 * HOUR_MS, True),                    # due exactly at ts + interval
+    (Cursor(T0, 8), T0 + 8 * HOUR_MS - 1, False),
+    (Cursor(T0, 4), T0 + 3 * HOUR_MS, False),
+    (Cursor(T0, 24), T0 + 8 * HOUR_MS, True),                   # a halt's long gap is capped at 8 h
+    (Cursor(T0, 24), T0 + 8 * HOUR_MS - 1, False),
+    (Cursor(T0, 0), T0, True),
+])
+def test_is_due(cursor, now, due):
+    assert funding.is_due(cursor, now) is due
+
+
+TEN_MIN = HOUR_MS // 6
+HL_MARKETS = {"BTC/USDT:USDT": {"baseName": "BTC"}, "ETH/USDT:USDT": {"baseName": "ETH"}}
+
+
+def test_per_symbol_poll_requests_only_due_symbols(monkeypatch):
+    now = T0 + 10 * HOUR_MS
+    fake = FakeVenue("hyperliquid", hourly(10))
+    cursors = {"BTC/USDT:USDT": Cursor(T0 + 7 * HOUR_MS, 1),   # due since T0 + 8 h
+               "ETH/USDT:USDT": Cursor(T0 + 9 * HOUR_MS, 4)}   # not due until T0 + 13 h
+    _, conn = poll(monkeypatch, "hyperliquid", fake, [BTC, ETH], cursors, now, HL_MARKETS)
+    assert fake.requests and all(r["coin"] == "BTC" for r in fake.requests)
+    assert {r["symbol"] for r in conn.inserted()} == {"BTC/USDT:USDT"}
+
+
+def test_a_due_symbol_with_nothing_new_stays_due(monkeypatch):
+    fake = FakeVenue("hyperliquid", hourly(1))  # the venue hasn't published past T0
+    cursors = {"BTC/USDT:USDT": Cursor(T0, 8)}
+    for now in (T0 + 8 * HOUR_MS + TEN_MIN, T0 + 9 * HOUR_MS + TEN_MIN):
+        fake.requests.clear()
+        inserted, _ = poll(monkeypatch, "hyperliquid", fake, [BTC], cursors, now, HL_MARKETS)
+        assert inserted == 0
+        assert fake.requests[0]["startTime"] == T0 + 1000
+
+
+def test_a_shortened_interval_recovers_then_takes_the_new_cadence(monkeypatch):
+    fake = FakeVenue("hyperliquid", hourly(5, step_h=4))  # the venue now settles every 4 h from T0
+    cursor = Cursor(T0, 8)                                # the store still says 8 h
+    seen = []
+    for now in (T0 + 4 * HOUR_MS + TEN_MIN, T0 + 8 * HOUR_MS + TEN_MIN,
+                T0 + 11 * HOUR_MS + TEN_MIN, T0 + 12 * HOUR_MS + TEN_MIN):
+        fake.requests.clear()
+        _, conn = poll(monkeypatch, "hyperliquid", fake, [BTC], {"BTC/USDT:USDT": cursor}, now, HL_MARKETS)
+        rows = [(r["timestamp"] * 1000, r["interval_hours"]) for r in conn.inserted()]
+        seen.append(([r["startTime"] for r in fake.requests], rows))
+        if rows:
+            ts, interval = rows[-1]
+            cursor = Cursor(int(ts), interval)  # what the next cursor query reads back
+    assert seen == [
+        ([], []),
+        ([T0 + 1000], [(T0 + 4 * HOUR_MS, 4), (T0 + 8 * HOUR_MS, 4)]),
+        ([], []),
+        ([T0 + 8 * HOUR_MS + 1000], [(T0 + 12 * HOUR_MS, 4)]),
+    ]
+
+
+@pytest.mark.parametrize("offset_s, sleep_s", [
+    (3 * 60 + 56, 3600 + 600 - (3 * 60 + 56)),  # a cycle that ends at :03:56 waits for the next :10
+    (5 * 60, 3600 + 600 - 5 * 60),              # before :10, still the next hour's :10
+    (3599, 601),
+])
+def test_the_funding_cycle_sleeps_until_ten_past_the_next_hour(monkeypatch, offset_s, sleep_s):
+    hour = T0 // 1000
+    slept = []
+    monkeypatch.setattr(funding.time, "time", lambda: hour + offset_s)
+    monkeypatch.setattr(funding.time, "sleep", slept.append)
+    funding._sleep_until_next_hour()
+    assert slept == [sleep_s]
 
 
 def test_a_failing_symbol_writes_nothing_and_the_next_still_polls(monkeypatch):
