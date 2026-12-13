@@ -1,6 +1,6 @@
-"""Funding rate collection: one thread per exchange, a cycle every hour at :10. Binance reads all
-symbols in one walk; the other venues read per symbol, and only the symbols whose next settlement
-is due (`is_due`).
+"""Funding rate collection: one thread per exchange, a cycle at startup and then every hour at :10.
+Binance reads all symbols in one walk; the other venues read per symbol, and only the symbols whose
+next settlement is due (`is_due`).
 
 Every row is a settlement as the venue's funding-history endpoint records it: the settlement time
 truncated to the whole second, the settled rate, and `interval_hours`, the gap to the symbol's
@@ -380,8 +380,8 @@ def _poll_per_symbol(exchange, config, conn, instruments, cursors, now_ms, call)
 
 def poll_settled(exchange, config: ExchangeConfig, conn, instruments: list[Instrument],
                  rate_limiter: RateLimiter) -> int:
-    """Store every settlement each active symbol has had since its newest stored one. Returns the
-    count inserted."""
+    """Store the settlements each active symbol has had since its newest stored one: every symbol on
+    Binance, only the due ones (`is_due`) elsewhere. Returns the count inserted."""
     def call(fn, params):
         return paced_call(rate_limiter, exchange, BINANCE_FUNDING_HISTORY_WEIGHT, fn, params)
 

@@ -258,20 +258,23 @@ BIN_MARKETS = {"BTC/USDT:USDT": {"id": "BTCUSDT"}, "ETH/USDT:USDT": {"id": "ETHU
                "NEW/USDT:USDT": {"id": "NEWUSDT"}, "OLD/USDT:USDT": {"id": "OLDUSDT"}}
 
 
-def test_binance_poll_walks_from_the_oldest_active_cursor_and_inserts_only_newer_rows(monkeypatch):
-    now = T0 + 24 * HOUR_MS
-    history = {"BTCUSDT": hourly(6, step_h=4, jitter_ms=3), "ETHUSDT": hourly(3, step_h=8, jitter_ms=4)}
-    requests = []
-
+def binance_fake(history, requests):
+    """Binance's all-symbols history: every row of `history` (venue symbol -> rows) from startTime on."""
     def fake(url, method="GET", headers=None, body=None):
         q = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).items()}
         requests.append(q)
         return [{"symbol": s, "fundingTime": t, "fundingRate": str(r)}
                 for s, rows in history.items() for t, r in rows if t >= int(q["startTime"])]
+    return fake
 
-    # ETH isn't due until T0 + 32 h: Binance's one walk still starts from its cursor.
-    cursors = {"BTC/USDT:USDT": Cursor(T0 + 12 * HOUR_MS, 4), "ETH/USDT:USDT": Cursor(T0 + 8 * HOUR_MS, 24)}
-    inserted, conn = poll(monkeypatch, "binance", fake, [BTC, ETH], cursors, now, BIN_MARKETS)
+
+def test_binance_poll_walks_from_the_oldest_active_cursor_and_inserts_only_newer_rows(monkeypatch):
+    now = T0 + 24 * HOUR_MS
+    history = {"BTCUSDT": hourly(6, step_h=4, jitter_ms=3), "ETHUSDT": hourly(3, step_h=8, jitter_ms=4)}
+    requests = []
+    cursors = {"BTC/USDT:USDT": Cursor(T0 + 12 * HOUR_MS, 4), "ETH/USDT:USDT": Cursor(T0 + 8 * HOUR_MS, 8)}
+    inserted, conn = poll(monkeypatch, "binance", binance_fake(history, requests), [BTC, ETH], cursors, now,
+                          BIN_MARKETS)
     assert requests == [{"startTime": str(T0 + 8 * HOUR_MS + 1000), "limit": "1000"}]
     rows = conn.inserted()
     assert [(r["symbol"], r["timestamp"] * 1000, r["interval_hours"]) for r in rows] == [
@@ -279,6 +282,18 @@ def test_binance_poll_walks_from_the_oldest_active_cursor_and_inserts_only_newer
         ("ETH/USDT:USDT", T0 + 16 * HOUR_MS, 8)]
     assert inserted == 3
     assert conn.kinds()[:2] == ["execute", "commit"]  # the cursor read ends before the network walk
+
+
+def test_binance_poll_reads_a_symbol_that_is_not_due(monkeypatch):
+    now = T0 + 6 * HOUR_MS
+    eth = Cursor(T0, 8)  # the store says 8 h; the venue now settles every 4 h
+    assert not funding.is_due(eth, now)
+    requests = []
+    fake = binance_fake({"ETHUSDT": hourly(2, step_h=4, jitter_ms=4)}, requests)
+    _, conn = poll(monkeypatch, "binance", fake, [ETH], {"ETH/USDT:USDT": eth}, now, BIN_MARKETS)
+    assert requests == [{"startTime": str(T0 + 1000), "limit": "1000"}]
+    assert [(r["symbol"], r["timestamp"] * 1000, r["interval_hours"]) for r in conn.inserted()] == [
+        ("ETH/USDT:USDT", T0 + 4 * HOUR_MS, 4)]
 
 
 def test_binance_poll_new_symbol_reaches_back_100h_and_never_past_7_days(monkeypatch):
@@ -326,12 +341,26 @@ TEN_MIN = HOUR_MS // 6
 HL_MARKETS = {"BTC/USDT:USDT": {"baseName": "BTC"}, "ETH/USDT:USDT": {"baseName": "ETH"}}
 
 
+class LookupLog(dict):
+    """A markets mapping that records each symbol looked up in it."""
+
+    def __init__(self, markets):
+        super().__init__(markets)
+        self.looked_up = []
+
+    def __getitem__(self, symbol):
+        self.looked_up.append(symbol)
+        return super().__getitem__(symbol)
+
+
 def test_per_symbol_poll_requests_only_due_symbols(monkeypatch):
     now = T0 + 10 * HOUR_MS
     fake = FakeVenue("hyperliquid", hourly(10))
     cursors = {"BTC/USDT:USDT": Cursor(T0 + 7 * HOUR_MS, 1),   # due since T0 + 8 h
                "ETH/USDT:USDT": Cursor(T0 + 9 * HOUR_MS, 4)}   # not due until T0 + 13 h
-    _, conn = poll(monkeypatch, "hyperliquid", fake, [BTC, ETH], cursors, now, HL_MARKETS)
+    markets = LookupLog(HL_MARKETS)
+    _, conn = poll(monkeypatch, "hyperliquid", fake, [BTC, ETH], cursors, now, markets)
+    assert set(markets.looked_up) == {"BTC/USDT:USDT"}
     assert fake.requests and all(r["coin"] == "BTC" for r in fake.requests)
     assert {r["symbol"] for r in conn.inserted()} == {"BTC/USDT:USDT"}
 
@@ -354,16 +383,15 @@ def test_a_shortened_interval_recovers_then_takes_the_new_cadence(monkeypatch):
                 T0 + 11 * HOUR_MS + TEN_MIN, T0 + 12 * HOUR_MS + TEN_MIN):
         fake.requests.clear()
         _, conn = poll(monkeypatch, "hyperliquid", fake, [BTC], {"BTC/USDT:USDT": cursor}, now, HL_MARKETS)
-        rows = [(r["timestamp"] * 1000, r["interval_hours"]) for r in conn.inserted()]
-        seen.append(([r["startTime"] for r in fake.requests], rows))
-        if rows:
-            ts, interval = rows[-1]
-            cursor = Cursor(int(ts), interval)  # what the next cursor query reads back
+        stored = [Cursor(int(r["timestamp"] * 1000), r["interval_hours"]) for r in conn.inserted()]
+        seen.append(([r["startTime"] for r in fake.requests], stored))
+        if stored:
+            cursor = stored[-1]  # what the next cursor query reads back
     assert seen == [
         ([], []),
-        ([T0 + 1000], [(T0 + 4 * HOUR_MS, 4), (T0 + 8 * HOUR_MS, 4)]),
+        ([T0 + 1000], [Cursor(T0 + 4 * HOUR_MS, 4), Cursor(T0 + 8 * HOUR_MS, 4)]),
         ([], []),
-        ([T0 + 8 * HOUR_MS + 1000], [(T0 + 12 * HOUR_MS, 4)]),
+        ([T0 + 8 * HOUR_MS + 1000], [Cursor(T0 + 12 * HOUR_MS, 4)]),
     ]
 
 
