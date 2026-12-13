@@ -210,15 +210,23 @@ def check_csv_rollback(conn):
 
 def check_cursors(conn):
     now = int(time.time() * 1000) // H * H
+    unknown = "SOL/USDT:USDT"  # its newest row has no known interval
+    seeded = {OTHER: [(now - 30 * 24 * H, 8), (now - 8 * H, 8), (now - 2 * H + 5, 4)],
+              unknown: [(now - 10 * H, 8), (now - 3 * H, None)]}
     with conn.cursor() as cur:
-        cur.execute("DELETE FROM funding_rates WHERE symbol = %s", (OTHER,))
-        for ts in (now - 30 * 24 * H, now - 8 * H, now - 2 * H + 5):
-            cur.execute(funding.INSERT_FUNDING_SQL, {"exchange": "binance", "asset_id": "BTC", "symbol": OTHER,
-                                                     "timestamp": ts / 1000, "rate": 1e-5, "interval_hours": 8})
+        cur.execute("DELETE FROM funding_rates WHERE symbol = ANY(%s)", (list(seeded),))
+        for symbol, rows in seeded.items():
+            for ts, interval in rows:
+                cur.execute(funding.INSERT_FUNDING_SQL, {"exchange": "binance", "asset_id": symbol.split("/")[0],
+                                                         "symbol": symbol, "timestamp": ts / 1000, "rate": 1e-5,
+                                                         "interval_hours": interval})
     conn.commit()
     cursors = funding.stored_cursors(conn, "binance")
     conn.commit()
-    check("stored_cursors gives the newest row within 7 days, in ms", cursors.get(OTHER) == now - 2 * H + 5, repr(cursors))
+    check("stored_cursors gives the newest row within 7 days, in ms, with that row's interval",
+          cursors.get(OTHER) == funding.Cursor(now - 2 * H + 5, 4), repr(cursors))
+    check("a newest row with no interval gives a cursor with none",
+          cursors.get(unknown) == funding.Cursor(now - 3 * H, None), repr(cursors))
 
 
 def check_generic_plan(conn):
