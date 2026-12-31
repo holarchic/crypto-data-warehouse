@@ -1,5 +1,11 @@
 # crypto-data-warehouse Architecture
 
+## Scope
+
+- Shared candle infrastructure: a historical warehouse, not a live feed proxy. Consumers keep their own real-time WebSocket and REST feeds.
+- Six exchanges are active: Binance, Bybit, OKX, Coinbase, HyperLiquid and dYdX. `SPEC.md` covers Lighter, Kraken and the tier 2 exchanges.
+- Symbols are ccxt-normalized (`BTC/USDT:USDT`), with `asset_id` as the canonical base (`BTC`, `ETH`).
+
 ## Components
 
 ### collector/
