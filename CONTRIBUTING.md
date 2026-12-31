@@ -20,6 +20,7 @@ docker compose up -d db && ./scripts/migrate.sh && docker compose up -d   # the 
 - Parameterize all SQL. No string interpolation.
 - Writes are idempotent: `INSERT … ON CONFLICT DO NOTHING`.
 - Symbols use ccxt format; `asset_id` is the canonical base (`collector/symbols.py`).
+- kebab-case for files, snake_case for Python.
 - Functions over classes. Guard clauses and early returns.
 - Data integrity over speed: never drop or invent data silently. A failure is logged and surfaces in `/status`.
 
