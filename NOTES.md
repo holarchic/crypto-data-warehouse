@@ -2,9 +2,9 @@
 
 Dated decisions and outcomes, newest first.
 
-## 2027-01-01 — HL repair paging: a design, not yet settled (T-039.1)
+## 2027-01-01 — HL repair paging designed (T-039.1)
 
-Design: the `candle_repair` sentinel beats through a run, and counts straight runs without a cursor advance, written at each start. The job sends one page at a count of 2. Reason: a gate on finish times can't tell a slow catch-up from a dead job, because a 429 halves the rate for the rest of a run. The monitor and its 36 h gate don't change. Affects: nothing yet; `plans/hl-repair-paging.md` holds the proposed SPEC text and the two review findings still open.
+Design: the `candle_repair` sentinel beats through a run, and counts straight runs without a cursor advance, written at each start. The job sends one page at a count of 2. Reason: a gate on finish times can't tell a slow catch-up from a dead job, because a 429 halves the rate for the rest of a run. Decision (David): a run that loses its database connection ends, and the next day's run recovers it. The monitor and its 36 h gate don't change. Affects: nothing yet; `plans/hl-repair-paging.md` holds the proposed SPEC text.
 
 ## 2026-12-31 — The state files live in Git
 
