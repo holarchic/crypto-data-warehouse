@@ -1,6 +1,6 @@
-## Status — 2026-12-31
+## Status — 2027-01-01
 
-Collection, the read API and nightly offsite backups worked at the December server checks, and the API reported v0.27.0 on 2026-12-24. In progress: v0.28.0 (due-only funding polls) is built and released but was not deployed at that check, and the last move-to-volume run had not started. T-038's 72 h error count is blocked on the v0.28.0 deploy.
+Collection, the read API and nightly offsite backups worked at the December server checks, and the API reported v0.27.0 on 2026-12-24. In progress: v0.28.0 (due-only funding polls) is released but was not deployed at that check, the last move-to-volume run had not started, and quieter paging for the HL repair (T-039) has a design in review. Blocked: T-038's 72 h error count waits on the v0.28.0 deploy, and T-039's design on David's answer about dropped database connections.
 
 ## Tasks
 
@@ -18,4 +18,5 @@ for: user · src: you · done: Bybit "Too many visits" ≤ 3,208 per 72 h and no
 
 ### T-039 — HL repair holds page hourly for ~18 h though nothing is lost · P2
 for: user · src: you · done: a one-day repair hold sends no page; two runs without an advance page once
-- [ ] .1 Design: a sentinel beat per finished repair run; page on 2 straight non-advances, not the 36 h floor
+- [ ] .1 Design: `plans/hl-repair-paging.md`, paused after review round 5; David decides whether a run resumes after losing its database connection
+- [ ] .2 Build it, its SPEC edit first
