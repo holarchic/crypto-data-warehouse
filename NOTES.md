@@ -2,6 +2,10 @@
 
 Dated decisions and outcomes, newest first.
 
+## 2027-01-01 — HL repair paging designed (T-039.1)
+
+Design: the `candle_repair` sentinel beats through a run, and counts straight runs without a cursor advance, written at each start. The job sends one page at a count of 2. Reason: a gate on finish times can't tell a slow catch-up from a dead job, because a 429 halves the rate for the rest of a run. Decision (David): a run that loses its database connection ends, and the next day's run recovers it. The monitor and its 36 h gate don't change. Affects: nothing yet; `plans/hl-repair-paging.md` holds the proposed SPEC text.
+
 ## 2026-12-31 — The state files live in Git
 
 Decision (David): AGENTS.md, SPEC.md, TASKS.md and NOTES.md are tracked here. Reason: every repository should carry its own state. Affects: they are public, so AGENTS.md rule 5 applies to them. Deploy rules moved from AGENTS.md to `deploy/README.md`, scope to `ARCHITECTURE.md` and naming conventions to `CONTRIBUTING.md`.
